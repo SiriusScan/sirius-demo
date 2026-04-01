@@ -73,12 +73,13 @@ sirius-demo/
 The `user_data.sh` bootstrap script:
 1. Installs Docker
 2. Clones **only this demo repo** (for the compose file and fixtures)
-3. Generates random secrets (`SIRIUS_API_KEY`, `NEXTAUTH_SECRET`, `INITIAL_ADMIN_PASSWORD`, `POSTGRES_PASSWORD`)
-4. Runs `docker compose -f docker-compose.demo.yml pull` then `up -d`
+3. Retrieves a fixed admin password from AWS SSM Parameter Store (`/sirius/demo/initial-admin-password`)
+4. Generates per-deploy secrets (`SIRIUS_API_KEY`, `NEXTAUTH_SECRET`, `POSTGRES_PASSWORD`)
+5. Runs `docker compose -f docker-compose.demo.yml pull` then `up -d`
 
-### Secrets generated at boot
+### Secrets and credentials
 
-Every fresh deploy generates unique secrets via `openssl rand`. No hardcoded passwords, no committed `.env` files. The API key is retrieved from the instance via SSM for data seeding.
+Every fresh deploy still generates unique values for `SIRIUS_API_KEY`, `NEXTAUTH_SECRET`, and `POSTGRES_PASSWORD` via `openssl rand`. The demo login password is intentionally fixed across rebuilds by reading `INITIAL_ADMIN_PASSWORD` from AWS SSM Parameter Store at `/sirius/demo/initial-admin-password`, so sales and demo teams can keep using the same credential after nightly rebuilds. No secrets are committed to the repository.
 
 ### Authentication-aware seeding
 
@@ -166,6 +167,14 @@ tail -200 /var/log/sirius-bootstrap.log
 
 # View generated secrets
 cat /opt/sirius/demo/.env
+
+# Retrieve the fixed admin password directly from SSM
+aws ssm get-parameter \
+  --region us-west-2 \
+  --name /sirius/demo/initial-admin-password \
+  --with-decryption \
+  --query 'Parameter.Value' \
+  --output text
 ```
 
 ## Related

@@ -38,6 +38,12 @@ variable "image_tag" {
   default     = "latest"
 }
 
+variable "initial_admin_password_parameter_name" {
+  description = "SSM Parameter Store name containing the fixed admin password for the demo UI"
+  type        = string
+  default     = "/sirius/demo/initial-admin-password"
+}
+
 variable "public_key" {
   description = "Public SSH key for demo instance access (leave empty to disable SSH)"
   type        = string

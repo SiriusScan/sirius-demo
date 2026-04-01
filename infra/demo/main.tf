@@ -26,6 +26,8 @@ provider "aws" {
   }
 }
 
+data "aws_caller_identity" "current" {}
+
 # Data source to get latest Ubuntu 22.04 LTS AMI
 data "aws_ami" "ubuntu" {
   most_recent = true
@@ -158,6 +160,26 @@ resource "aws_iam_role_policy_attachment" "cloudwatch_agent" {
   policy_arn = "arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy"
 }
 
+resource "aws_iam_role_policy" "demo_instance_ssm_parameters" {
+  name_prefix = "sirius-demo-ssm-parameters-"
+  role        = aws_iam_role.demo_instance.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "ssm:GetParameter"
+        ]
+        Resource = [
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter${var.initial_admin_password_parameter_name}"
+        ]
+      }
+    ]
+  })
+}
+
 # Instance profile
 resource "aws_iam_instance_profile" "demo" {
   name_prefix = "sirius-demo-instance-profile-"
@@ -203,8 +225,10 @@ resource "aws_instance" "demo" {
   }
 
   user_data = templatefile("${path.module}/user_data.sh", {
-    elastic_ip = aws_eip.demo.public_ip
-    image_tag  = var.image_tag
+    aws_region                            = var.aws_region
+    elastic_ip                            = aws_eip.demo.public_ip
+    image_tag                             = var.image_tag
+    initial_admin_password_parameter_name = var.initial_admin_password_parameter_name
   })
 
   # Ensure instance is replaced when user data changes

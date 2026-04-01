@@ -14,6 +14,7 @@ apt-get update -y
 DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
 
 apt-get install -y \
+    awscli \
     git \
     jq \
     curl \
@@ -48,10 +49,22 @@ cd /opt/sirius
 git clone --depth 1 https://github.com/SiriusScan/sirius-demo.git demo
 cd /opt/sirius/demo
 
-# ── Generate secrets ─────────────────────────────────────────────────────────
+# ── Retrieve fixed admin password ────────────────────────────────────────────
+FIXED_ADMIN_PASSWORD=$(aws ssm get-parameter \
+    --region "${aws_region}" \
+    --name "${initial_admin_password_parameter_name}" \
+    --with-decryption \
+    --query 'Parameter.Value' \
+    --output text)
+
+if [ -z "$FIXED_ADMIN_PASSWORD" ] || [ "$FIXED_ADMIN_PASSWORD" = "None" ]; then
+    echo "Failed to retrieve fixed admin password from SSM"
+    exit 1
+fi
+
+# ── Generate other secrets ───────────────────────────────────────────────────
 GENERATED_API_KEY=$(openssl rand -hex 32)
 GENERATED_NEXTAUTH_SECRET=$(openssl rand -hex 32)
-GENERATED_ADMIN_PASSWORD=$(openssl rand -base64 16 | tr -d '/+=' | head -c 20)
 GENERATED_PG_PASSWORD=$(openssl rand -hex 16)
 
 # ── Write .env ───────────────────────────────────────────────────────────────
@@ -63,7 +76,7 @@ NEXT_PUBLIC_DEMO_MODE=true
 # Secrets
 POSTGRES_PASSWORD=$GENERATED_PG_PASSWORD
 NEXTAUTH_SECRET=$GENERATED_NEXTAUTH_SECRET
-INITIAL_ADMIN_PASSWORD=$GENERATED_ADMIN_PASSWORD
+INITIAL_ADMIN_PASSWORD=$FIXED_ADMIN_PASSWORD
 SIRIUS_API_KEY=$GENERATED_API_KEY
 
 # Database
