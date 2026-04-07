@@ -399,13 +399,30 @@ jobs:
             --region "$AWS_REGION" \
             --query "Command.CommandId" --output text)
 
-          sleep 5
+          # Poll for SSM command completion instead of fixed sleep
+          for i in $(seq 1 12); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$CMD_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --region "$AWS_REGION" \
+              --query "Status" --output text 2>/dev/null || echo "Pending")
+            if [ "$STATUS" = "Success" ]; then
+              break
+            fi
+            echo "Waiting for SSM command... ($i/12, status: $STATUS)"
+            sleep 5
+          done
 
           API_KEY=$(aws ssm get-command-invocation \
             --command-id "$CMD_ID" \
             --instance-id "$INSTANCE_ID" \
             --region "$AWS_REGION" \
             --query "StandardOutputContent" --output text | tr -d '[:space:]')
+
+          if [ -z "$API_KEY" ]; then
+            echo "::error::Failed to retrieve API key from instance"
+            exit 1
+          fi
 
           echo "::add-mask::$API_KEY"
           echo "api_key=$API_KEY" >> "$GITHUB_OUTPUT"

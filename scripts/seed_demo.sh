@@ -14,14 +14,13 @@ if [ -z "$API_KEY" ]; then
 fi
 FIXTURES_DIR="$(dirname "$0")/../fixtures"
 INDEX_FILE="$FIXTURES_DIR/index.json"
-LOG_FILE="/var/log/sirius/seed-demo.log"
+LOG_DIR="/var/log/sirius"
 
-# Create log directory if it doesn't exist
-mkdir -p "$(dirname "$LOG_FILE")"
-
-# Log to both file and console
-exec > >(tee -a "$LOG_FILE")
-exec 2>&1
+# Log to file + console if writable, otherwise console only
+if mkdir -p "$LOG_DIR" 2>/dev/null; then
+  exec > >(tee -a "$LOG_DIR/seed-demo.log")
+  exec 2>&1
+fi
 
 echo "========================================="
 echo "SiriusScan Demo Data Seeding"
