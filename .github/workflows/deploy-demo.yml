@@ -32,18 +32,13 @@ on:
   push:
     branches: [main]
 
-  # Terraform / infra validation on PRs
-  pull_request:
-    branches: [main]
-    paths:
-      - "infra/**"
-      - "docker-compose.demo.yml"
-      - ".github/workflows/deploy-demo.yml"
-
 env:
   AWS_REGION: us-west-2
   TERRAFORM_DIR: infra/demo
   DEMO_INSTANCE_TYPE: t3.medium
+  DEMO_BASE_DOMAIN: opensecurity.com
+  DEMO_SUBDOMAIN: scan
+  DEMO_DOMAIN: scan.opensecurity.com
 
 jobs:
   # ── Decide: full rebuild vs fast update ──────────────────────────────────
@@ -69,14 +64,21 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Determine image tag
+      - name: Determine and validate image tag
         id: tag
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "image_tag=${{ github.event.inputs.image_tag || 'latest' }}" >> "$GITHUB_OUTPUT"
+            TAG="${{ github.event.inputs.image_tag || 'latest' }}"
           else
-            echo "image_tag=latest" >> "$GITHUB_OUTPUT"
+            TAG="latest"
           fi
+
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid image_tag: $TAG"
+            exit 1
+          fi
+
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Check existing demo instance health
         id: check
@@ -98,12 +100,13 @@ jobs:
           echo "instance_id=$INSTANCE_ID" >> "$GITHUB_OUTPUT"
           echo "public_ip=$PUBLIC_IP" >> "$GITHUB_OUTPUT"
 
-          if curl -sf --max-time 10 "http://$PUBLIC_IP:9001/health" > /dev/null 2>&1; then
+          if curl -sf --max-time 10 "https://${DEMO_DOMAIN}/health" > /dev/null 2>&1 \
+            && curl -sf --max-time 10 -I "https://${DEMO_DOMAIN}" > /dev/null 2>&1; then
             echo "instance_healthy=true" >> "$GITHUB_OUTPUT"
-            echo "Instance $INSTANCE_ID is healthy at $PUBLIC_IP"
+            echo "Instance $INSTANCE_ID is healthy at https://${DEMO_DOMAIN}"
           else
             echo "instance_healthy=false" >> "$GITHUB_OUTPUT"
-            echo "Instance $INSTANCE_ID is NOT healthy"
+            echo "Instance $INSTANCE_ID is NOT healthy at https://${DEMO_DOMAIN}"
           fi
 
       - name: Decide deployment strategy
@@ -113,21 +116,18 @@ jobs:
           HEALTHY="${{ steps.check.outputs.instance_healthy }}"
           EVENT="${{ github.event_name }}"
 
-          # Force rebuild requested
           if [ "$FORCE" = "true" ]; then
             echo "strategy=full" >> "$GITHUB_OUTPUT"
             echo "Strategy: full (force_rebuild=true)"
             exit 0
           fi
 
-          # Scheduled runs always do a full deploy
           if [ "$EVENT" = "schedule" ]; then
             echo "strategy=full" >> "$GITHUB_OUTPUT"
             echo "Strategy: full (scheduled)"
             exit 0
           fi
 
-          # If instance is healthy, do a fast update
           if [ "$HEALTHY" = "true" ]; then
             echo "strategy=fast" >> "$GITHUB_OUTPUT"
             echo "Strategy: fast (instance healthy)"
@@ -136,9 +136,9 @@ jobs:
             echo "Strategy: full (no healthy instance)"
           fi
 
-  # ── Fast update: pull new images on existing instance ────────────────────
+  # ── Fast update: git pull --ff-only + pull new images on existing instance ──
   fast-update:
-    name: Fast Update (in-place image pull)
+    name: Fast Update (git pull + in-place image pull)
     runs-on: ubuntu-latest
     needs: preflight
     if: needs.preflight.outputs.strategy == 'fast'
@@ -159,7 +159,7 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Pull new images and restart via SSM
+      - name: Pull repo updates, pull new images, and restart via SSM
         id: update
         run: |
           INSTANCE_ID="${{ needs.preflight.outputs.instance_id }}"
@@ -167,19 +167,27 @@ jobs:
 
           echo "Sending update command to $INSTANCE_ID (tag: $IMAGE_TAG)..."
 
+          PARAMS=$(jq -n --arg tag "$IMAGE_TAG" '{
+            commands: [
+              "set -euo pipefail",
+              "cd /opt/sirius/demo",
+              "git pull --ff-only origin main",
+              ("if grep -q \"^IMAGE_TAG=\" .env; then sed -i \"s/^IMAGE_TAG=.*/IMAGE_TAG=" + $tag + "/\" .env; else echo \"IMAGE_TAG=" + $tag + "\" >> .env; fi"),
+              "docker compose -f docker-compose.demo.yml pull",
+              "docker compose -f docker-compose.demo.yml up -d --remove-orphans",
+              "echo \"Update complete — waiting for local loopback health...\"",
+              "timeout 120 bash -c '\''until [ \"$(docker inspect --format=\"{{.State.Status}}:{{.State.ExitCode}}\" sirius-migrate 2>/dev/null)\" = \"exited:0\" ]; do sleep 3; done'\''",
+              "timeout 120 bash -c '\''until curl -sf http://127.0.0.1:9001/health > /dev/null; do sleep 5; done'\''",
+              "timeout 120 bash -c '\''until curl -sf -I http://127.0.0.1:3000 > /dev/null; do sleep 5; done'\''",
+              "docker compose -f docker-compose.demo.yml ps -a --format \"table {{.Name}}\\t{{.Status}}\""
+            ]
+          }')
+
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
             --timeout-seconds 300 \
-            --parameters "commands=[
-              \"cd /opt/sirius/demo\",
-              \"sed -i 's/^IMAGE_TAG=.*/IMAGE_TAG=$IMAGE_TAG/' .env\",
-              \"docker compose -f docker-compose.demo.yml pull\",
-              \"docker compose -f docker-compose.demo.yml up -d --remove-orphans\",
-              \"echo 'Update complete — waiting for API health...'\",
-              \"timeout 120 bash -c 'until curl -sf http://localhost:9001/health > /dev/null; do sleep 5; done'\",
-              \"docker compose -f docker-compose.demo.yml ps\"
-            ]" \
+            --parameters "$PARAMS" \
             --region "$AWS_REGION" \
             --query "Command.CommandId" \
             --output text)
@@ -187,7 +195,6 @@ jobs:
           echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
           echo "SSM command: $COMMAND_ID"
 
-          # Wait for completion
           for i in $(seq 1 30); do
             STATUS=$(aws ssm get-command-invocation \
               --command-id "$COMMAND_ID" \
@@ -200,25 +207,21 @@ jobs:
 
             if [ "$STATUS" = "Success" ]; then
               echo "Fast update succeeded"
-
               aws ssm get-command-invocation \
                 --command-id "$COMMAND_ID" \
                 --instance-id "$INSTANCE_ID" \
                 --region "$AWS_REGION" \
                 --query "StandardOutputContent" \
                 --output text | tail -30
-
               exit 0
             elif [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
               echo "Fast update failed ($STATUS)"
-
               aws ssm get-command-invocation \
                 --command-id "$COMMAND_ID" \
                 --instance-id "$INSTANCE_ID" \
                 --region "$AWS_REGION" \
                 --query "StandardErrorContent" \
                 --output text | tail -30
-
               exit 1
             fi
 
@@ -228,33 +231,31 @@ jobs:
           echo "Timed out waiting for SSM command"
           exit 1
 
-      - name: Verify health after update
+      - name: Verify HTTPS health after update
         run: |
-          PUBLIC_IP="${{ needs.preflight.outputs.public_ip }}"
-
           for i in $(seq 1 12); do
-            if curl -sf --max-time 10 "http://$PUBLIC_IP:9001/health" > /dev/null; then
-              echo "API healthy"
+            if curl -sf --max-time 10 "https://${DEMO_DOMAIN}/health" > /dev/null; then
+              echo "API health probe healthy via HTTPS"
               break
             fi
-            echo "Waiting for API... ($i/12)"
+            echo "Waiting for HTTPS health probe... ($i/12)"
             sleep 10
           done
 
-          curl -sf "http://$PUBLIC_IP:9001/health" || { echo "API not healthy after update"; exit 1; }
+          curl -sf --max-time 10 "https://${DEMO_DOMAIN}/health" > /dev/null || { echo "API health probe failed after update"; exit 1; }
 
           for i in $(seq 1 18); do
-            if curl -sf --max-time 10 -I "http://$PUBLIC_IP:3000" > /dev/null; then
-              echo "UI healthy"
+            if curl -sf --max-time 10 -I "https://${DEMO_DOMAIN}" > /dev/null; then
+              echo "UI healthy via HTTPS"
               break
             fi
             echo "Waiting for UI... ($i/18)"
             sleep 10
           done
 
-          curl -sf --max-time 10 -I "http://$PUBLIC_IP:3000" > /dev/null || { echo "UI not healthy after update"; exit 1; }
+          curl -sf --max-time 10 -I "https://${DEMO_DOMAIN}" > /dev/null || { echo "UI not healthy after update"; exit 1; }
 
-          echo "Fast update verified — all services healthy"
+          echo "Fast update verified — all services healthy at https://${DEMO_DOMAIN}"
 
   # ── Full deploy: terraform destroy + apply ───────────────────────────────
   full-deploy:
@@ -266,7 +267,6 @@ jobs:
     outputs:
       instance_id: ${{ steps.deploy.outputs.instance_id }}
       public_ip: ${{ steps.deploy.outputs.public_ip }}
-      api_key: ${{ steps.deploy.outputs.api_key }}
 
     permissions:
       id-token: write
@@ -315,6 +315,7 @@ jobs:
             -var="vpc_id=vpc-416eeb39" \
             -var="subnet_id=subnet-d31ffe8e" \
             -var="aws_region=us-west-2" \
+            -var="demo_domain=${{ env.DEMO_DOMAIN }}" \
             -var="instance_type=${{ env.DEMO_INSTANCE_TYPE }}" \
             -var="root_volume_size=30" \
             -var="image_tag=$IMAGE_TAG" \
@@ -326,123 +327,116 @@ jobs:
 
           echo "instance_id=$INSTANCE_ID" >> "$GITHUB_OUTPUT"
           echo "public_ip=$PUBLIC_IP" >> "$GITHUB_OUTPUT"
-          echo "ui_url=http://$PUBLIC_IP:3000" >> "$GITHUB_OUTPUT"
-          echo "api_url=http://$PUBLIC_IP:9001" >> "$GITHUB_OUTPUT"
+          echo "ui_url=https://${DEMO_DOMAIN}" >> "$GITHUB_OUTPUT"
+          echo "health_url=https://${DEMO_DOMAIN}/health" >> "$GITHUB_OUTPUT"
+
+      - name: Update Route 53 DNS (scan.opensecurity.com)
+        run: |
+          chmod +x scripts/update-dns.sh
+          ./scripts/update-dns.sh "${{ steps.deploy.outputs.public_ip }}" "${{ env.DEMO_BASE_DOMAIN }}" "${{ env.DEMO_SUBDOMAIN }}"
 
       - name: Wait for instance bootstrap
-        run: sleep 60
+        run: sleep 90
 
-      - name: Retrieve bootstrap logs
-        if: always()
+      - name: Health check (HTTPS via Caddy)
+        id: health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf --max-time 10 "https://${DEMO_DOMAIN}/health" > /dev/null; then
+              echo "API health probe is healthy at https://${DEMO_DOMAIN}/health"
+              break
+            fi
+            echo "Waiting for HTTPS API health probe... ($i/60)"
+            sleep 20
+          done
+
+          curl -sf --max-time 10 "https://${DEMO_DOMAIN}/health" > /dev/null || { echo "API health check failed after 20 min"; exit 1; }
+
+          for i in $(seq 1 30); do
+            if curl -sf --max-time 10 -I "https://${DEMO_DOMAIN}" > /dev/null; then
+              echo "UI is healthy at https://${DEMO_DOMAIN}"
+              break
+            fi
+            echo "Waiting for HTTPS UI... ($i/30)"
+            sleep 10
+          done
+
+          curl -sf --max-time 10 -I "https://${DEMO_DOMAIN}" > /dev/null || { echo "UI health check failed after 5 min"; exit 1; }
+
+      - name: Check container status on failure (no raw bootstrap log dump)
+        if: failure() && steps.deploy.outputs.instance_id != ''
         run: |
           INSTANCE_ID="${{ steps.deploy.outputs.instance_id }}"
-          aws ssm send-command \
+          CMD_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
-            --parameters 'commands=["tail -200 /var/log/sirius-bootstrap.log"]' \
+            --parameters '{"commands":["cd /opt/sirius/demo && docker compose -f docker-compose.demo.yml ps -a --format \"table {{.Name}}\\t{{.Status}}\""]}' \
             --region "$AWS_REGION" \
-            --output text --query "Command.CommandId" > /tmp/cmd-id.txt 2>&1 || true
+            --query "Command.CommandId" \
+            --output text 2>/dev/null || true)
 
-          sleep 10
+          if [ -n "$CMD_ID" ] && [ "$CMD_ID" != "None" ]; then
+            sleep 10
+            aws ssm get-command-invocation \
+              --command-id "$CMD_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --region "$AWS_REGION" \
+              --query "StandardOutputContent" \
+              --output text 2>/dev/null || true
+          fi
 
-          if [ -s /tmp/cmd-id.txt ]; then
-            CMD_ID=$(head -1 /tmp/cmd-id.txt)
-            if [ -n "$CMD_ID" ] && [ "$CMD_ID" != "None" ]; then
+      - name: Seed demo data (over loopback via SSM)
+        if: github.event.inputs.skip_seeding != 'true' && steps.health.outcome == 'success'
+        run: |
+          INSTANCE_ID="${{ steps.deploy.outputs.instance_id }}"
+
+          sleep 15
+
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --timeout-seconds 300 \
+            --parameters '{"commands":["set -euo pipefail","cd /opt/sirius/demo","chmod +x scripts/seed_demo.sh","./scripts/seed_demo.sh http://127.0.0.1:9001"]}' \
+            --region "$AWS_REGION" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "Seeding SSM command: $CMD_ID"
+
+          for i in $(seq 1 30); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$CMD_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --region "$AWS_REGION" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "  [$i/30] Seeding status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
               aws ssm get-command-invocation \
                 --command-id "$CMD_ID" \
                 --instance-id "$INSTANCE_ID" \
                 --region "$AWS_REGION" \
                 --query "StandardOutputContent" \
-                --output text 2>&1 | tail -100 || true
+                --output text | tail -40
+              exit 0
+            elif [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
+              echo "::error::Demo data seeding failed ($STATUS)"
+              aws ssm get-command-invocation \
+                --command-id "$CMD_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --region "$AWS_REGION" \
+                --query "StandardErrorContent" \
+                --output text | tail -40
+              exit 1
             fi
-          fi
 
-      - name: Health check
-        id: health
-        run: |
-          PUBLIC_IP="${{ steps.deploy.outputs.public_ip }}"
-          INSTANCE_ID="${{ steps.deploy.outputs.instance_id }}"
-
-          for i in $(seq 1 60); do
-            if curl -sf "http://$PUBLIC_IP:9001/health" > /dev/null; then
-              echo "API is healthy"
-              break
-            fi
-            echo "Waiting for API... ($i/60)"
-            sleep 20
-          done
-
-          curl -sf "http://$PUBLIC_IP:9001/health" || { echo "API health check failed after 20 min"; exit 1; }
-
-          # UI (Next.js) takes longer to start than the Go API — retry with backoff
-          for i in $(seq 1 30); do
-            if curl -sf --max-time 10 -I "http://$PUBLIC_IP:3000" > /dev/null; then
-              echo "UI is healthy"
-              break
-            fi
-            echo "Waiting for UI... ($i/30)"
             sleep 10
           done
 
-          curl -sf --max-time 10 -I "http://$PUBLIC_IP:3000" > /dev/null || { echo "UI health check failed after 5 min"; exit 1; }
-
-      - name: Retrieve API key from instance
-        id: get_api_key
-        if: steps.health.outcome == 'success'
-        run: |
-          INSTANCE_ID="${{ steps.deploy.outputs.instance_id }}"
-
-          CMD_ID=$(aws ssm send-command \
-            --instance-ids "$INSTANCE_ID" \
-            --document-name "AWS-RunShellScript" \
-            --parameters 'commands=["grep ^SIRIUS_API_KEY= /opt/sirius/demo/.env | cut -d= -f2"]' \
-            --region "$AWS_REGION" \
-            --query "Command.CommandId" --output text)
-
-          # Poll for SSM command completion instead of fixed sleep
-          for i in $(seq 1 12); do
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$CMD_ID" \
-              --instance-id "$INSTANCE_ID" \
-              --region "$AWS_REGION" \
-              --query "Status" --output text 2>/dev/null || echo "Pending")
-            if [ "$STATUS" = "Success" ]; then
-              break
-            fi
-            echo "Waiting for SSM command... ($i/12, status: $STATUS)"
-            sleep 5
-          done
-
-          API_KEY=$(aws ssm get-command-invocation \
-            --command-id "$CMD_ID" \
-            --instance-id "$INSTANCE_ID" \
-            --region "$AWS_REGION" \
-            --query "StandardOutputContent" --output text | tr -d '[:space:]')
-
-          if [ -z "$API_KEY" ]; then
-            echo "::error::Failed to retrieve API key from instance"
-            exit 1
-          fi
-
-          echo "::add-mask::$API_KEY"
-          echo "api_key=$API_KEY" >> "$GITHUB_OUTPUT"
-
-      - name: Update DNS
-        if: steps.health.outcome == 'success'
-        run: |
-          chmod +x scripts/update-dns.sh
-          ./scripts/update-dns.sh "${{ steps.deploy.outputs.public_ip }}" opensecurity.com sirius || echo "DNS update failed, continuing"
-
-      - name: Seed demo data
-        if: github.event.inputs.skip_seeding != 'true' && steps.health.outcome == 'success'
-        run: |
-          PUBLIC_IP="${{ steps.deploy.outputs.public_ip }}"
-          API_KEY="${{ steps.get_api_key.outputs.api_key }}"
-
-          sleep 30
-
-          chmod +x scripts/seed_demo.sh
-          ./scripts/seed_demo.sh "http://$PUBLIC_IP:9001" "$API_KEY" || echo "Data seeding failed, continuing"
+          echo "::error::Timed out waiting for demo data seeding"
+          exit 1
 
       - name: Deployment summary
         if: always()
@@ -452,6 +446,6 @@ jobs:
           echo "===== Deployment Summary ====="
           echo "Instance ID: $INSTANCE_ID"
           echo "Public IP:   $PUBLIC_IP"
-          echo "UI:  http://$PUBLIC_IP:3000"
-          echo "API: http://$PUBLIC_IP:9001"
+          echo "UI:          https://${DEMO_DOMAIN}"
+          echo "Health:      https://${DEMO_DOMAIN}/health"
           echo "=============================="

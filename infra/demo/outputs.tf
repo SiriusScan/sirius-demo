@@ -19,13 +19,13 @@ output "instance_public_dns" {
 }
 
 output "ui_url" {
-  description = "URL to access SiriusScan UI"
-  value       = "http://${aws_eip.demo.public_ip}:3000"
+  description = "HTTPS URL to access SiriusScan UI"
+  value       = "https://${var.demo_domain}"
 }
 
-output "api_url" {
-  description = "URL to access SiriusScan API"
-  value       = "http://${aws_eip.demo.public_ip}:9001"
+output "health_url" {
+  description = "HTTPS URL for read-only SiriusScan API health probe"
+  value       = "https://${var.demo_domain}/health"
 }
 
 output "security_group_id" {
@@ -39,7 +39,6 @@ output "instance_connect_command" {
 }
 
 output "ssh_connect_command" {
-  description = "SSH command to connect to instance (if public_key is configured)"
-  value       = var.public_key != "" ? "ssh ubuntu@${aws_eip.demo.public_ip}" : "SSH not configured - use SSM Session Manager instead"
+  description = "SSH command to connect to instance (only when public_key and ssh_allowed_cidrs are both configured)"
+  value       = var.public_key != "" && length(var.ssh_allowed_cidrs) > 0 ? "ssh ubuntu@${aws_eip.demo.public_ip}" : "SSH disabled - use SSM Session Manager instead"
 }
-

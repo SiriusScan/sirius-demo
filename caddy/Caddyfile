@@ -1,0 +1,25 @@
+{$DEMO_SITE_ADDRESS:scan.opensecurity.com} {
+	encode gzip zstd
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Read-only API liveness probe for monitoring and deploy health checks
+	@api_health {
+		path /health
+		method GET HEAD
+	}
+	handle @api_health {
+		reverse_proxy sirius-api:9001
+	}
+
+	# SiriusScan Web UI (Next.js serves /api/auth/* and /api/trpc/*)
+	handle {
+		reverse_proxy sirius-ui:3000
+	}
+}

@@ -31,13 +31,11 @@ The demo deployment can automatically update DNS records when a new instance is 
 
 3. **Deploy with DNS**
    ```bash
-   # Trigger deployment with DNS
-   gh workflow run deploy-demo.yml \
-     --field domain="yourdomain.com" \
-     --field subdomain="demo"
+   # Default demo hostname: scan.opensecurity.com
+   gh workflow run deploy-demo.yml
    ```
 
-**Result:** `http://demo.yourdomain.com:3000`
+**Result:** `https://scan.opensecurity.com` (TLS terminated automatically by Caddy)
 
 ### Option 2: Cloudflare (Alternative)
 
@@ -102,14 +100,14 @@ gh workflow run deploy-demo.yml \
 
 ## 🔧 Manual DNS Update
 
-If you need to update DNS manually:
+If you need to update DNS manually (defaults to subdomain `scan`, and refuses to overwrite/delete an existing `CNAME`):
 
 ```bash
-# Update DNS record
-./scripts/update-dns.sh 34.219.87.111 yourdomain.com demo
+# Update DNS A record for scan.opensecurity.com
+./scripts/update-dns.sh 34.219.87.111 opensecurity.com scan
 
 # Check current DNS
-nslookup demo.yourdomain.com
+nslookup scan.opensecurity.com
 ```
 
 ## 📋 Required AWS Permissions

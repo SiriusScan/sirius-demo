@@ -56,64 +56,87 @@ resource "aws_key_pair" "demo" {
 }
 
 # Security Group for demo instance
+# Only HTTP (80) and HTTPS (443) are exposed publicly for Caddy TLS termination.
+# Internal service ports (3000, 9001, 50051, 5432, 6379, 5672, 15672) stay closed
+# and are bound strictly to 127.0.0.1 on the host.
+# Outbound egress is restricted to HTTPS/HTTP/DNS/NTP to prevent arbitrary
+# outbound port scanning from AWS EC2; demo scans target isolated local containers
+# on the internal-only Docker network (demo-targets).
 resource "aws_security_group" "demo" {
   name_prefix = "sirius-demo-sg-"
-  description = "Security group for SiriusScan demo environment"
+  description = "Hardened security group for SiriusScan demo environment"
   vpc_id      = var.vpc_id
 
-  # HTTP access to UI
+  # HTTP for Let's Encrypt ACME HTTP-01 challenges and automatic HTTPS redirects
   ingress {
-    description = "UI Access"
-    from_port   = 3000
-    to_port     = 3000
-    protocol    = "tcp"
-    cidr_blocks = var.allowed_cidrs
-  }
-
-  # HTTP access to API
-  ingress {
-    description = "API Access"
-    from_port   = 9001
-    to_port     = 9001
-    protocol    = "tcp"
-    cidr_blocks = var.allowed_cidrs
-  }
-
-  # Optional: HTTP/HTTPS for future ALB
-  ingress {
-    description = "HTTP"
+    description = "HTTP (ACME and HTTPS redirect)"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
     cidr_blocks = var.allowed_cidrs
   }
 
+  # HTTPS served by Caddy reverse proxy (scan.opensecurity.com)
   ingress {
-    description = "HTTPS"
+    description = "HTTPS (Caddy reverse proxy)"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
     cidr_blocks = var.allowed_cidrs
   }
 
-  # SSH access (conditional on public_key being provided)
+  # SSH access is disabled by default (use AWS SSM Session Manager).
+  # Only opened when BOTH public_key and explicit non-empty ssh_allowed_cidrs are set.
   dynamic "ingress" {
-    for_each = var.public_key != "" ? [1] : []
+    for_each = var.public_key != "" && length(var.ssh_allowed_cidrs) > 0 ? [1] : []
     content {
-      description = "SSH Access"
+      description = "Restricted SSH Access"
       from_port   = 22
       to_port     = 22
       protocol    = "tcp"
-      cidr_blocks = length(var.ssh_allowed_cidrs) > 0 ? var.ssh_allowed_cidrs : var.allowed_cidrs
+      cidr_blocks = var.ssh_allowed_cidrs
     }
   }
 
-  # Allow all outbound traffic
+  # Restricted egress: no unrestricted 0.0.0.0/0 all-protocol/all-port outbound rule.
+  # Prevents arbitrary port scanning against external hosts from AWS EC2.
   egress {
-    description = "All outbound traffic"
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
+    description = "HTTPS outbound (GHCR, GitHub, AWS SSM, ACME)"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "HTTP outbound (Ubuntu apt mirrors, OCSP/ACME)"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "DNS outbound (UDP)"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "DNS outbound (TCP)"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "NTP outbound (time sync)"
+    from_port   = 123
+    to_port     = 123
+    protocol    = "udp"
     cidr_blocks = ["0.0.0.0/0"]
   }
 
@@ -217,6 +240,13 @@ resource "aws_instance" "demo" {
   # SSH key pair (conditional)
   key_name = var.public_key != "" ? aws_key_pair.demo[0].key_name : null
 
+  # Enforce IMDSv2 and restrict hop limit to 1 so containers cannot query IMDS
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
   root_block_device {
     volume_type           = "gp3"
     volume_size           = var.root_volume_size
@@ -226,7 +256,7 @@ resource "aws_instance" "demo" {
 
   user_data = templatefile("${path.module}/user_data.sh", {
     aws_region                            = var.aws_region
-    elastic_ip                            = aws_eip.demo.public_ip
+    demo_domain                           = var.demo_domain
     image_tag                             = var.image_tag
     initial_admin_password_parameter_name = var.initial_admin_password_parameter_name
   })
@@ -244,4 +274,3 @@ resource "aws_eip_association" "demo" {
   instance_id   = aws_instance.demo.id
   allocation_id = aws_eip.demo.id
 }
-

@@ -1,28 +1,35 @@
 #!/bin/bash
 
-# Update DNS record for SiriusScan demo
+# Update DNS A record for SiriusScan demo
 # Usage: ./update-dns.sh <elastic-ip> <domain> [subdomain]
 
-set -e
+set -euo pipefail
 
-ELASTIC_IP="$1"
-DOMAIN="$2"
-SUBDOMAIN="${3:-demo}"
+ELASTIC_IP="${1:-}"
+DOMAIN="${2:-}"
+SUBDOMAIN="${3:-scan}"
 
 if [ -z "$ELASTIC_IP" ] || [ -z "$DOMAIN" ]; then
     echo "Usage: $0 <elastic-ip> <domain> [subdomain]"
-    echo "Example: $0 34.219.87.111 yourdomain.com demo"
+    echo "Example: $0 34.219.87.111 opensecurity.com scan"
     exit 1
 fi
 
 FULL_DOMAIN="${SUBDOMAIN}.${DOMAIN}"
+
+# Guardrail: never overwrite or hijack the primary `sirius.<domain>` hostname
+if [ "${SUBDOMAIN,,}" = "sirius" ]; then
+    echo "❌ Refusing to modify protected subdomain: $FULL_DOMAIN"
+    echo "Use the dedicated demo subdomain (default: scan)."
+    exit 1
+fi
 
 echo "🌐 Updating DNS A record for $FULL_DOMAIN -> $ELASTIC_IP"
 
 # Check if Route 53 hosted zone exists
 HOSTED_ZONE_ID=$(aws route53 list-hosted-zones --query "HostedZones[?Name=='${DOMAIN}.'].Id" --output text)
 
-if [ -z "$HOSTED_ZONE_ID" ]; then
+if [ -z "$HOSTED_ZONE_ID" ] || [ "$HOSTED_ZONE_ID" = "None" ]; then
     echo "❌ No Route 53 hosted zone found for $DOMAIN"
     echo "Please create a hosted zone in Route 53 first:"
     echo "1. Go to Route 53 in AWS Console"
@@ -32,52 +39,28 @@ if [ -z "$HOSTED_ZONE_ID" ]; then
 fi
 
 # Remove leading slash from hosted zone ID
-HOSTED_ZONE_ID=$(echo $HOSTED_ZONE_ID | sed 's|/hostedzone/||')
+HOSTED_ZONE_ID="${HOSTED_ZONE_ID#/hostedzone/}"
 
 echo "📋 Found hosted zone: $HOSTED_ZONE_ID"
 
-# Check for conflicting CNAME and delete it first
+# Refuse to destroy an existing CNAME record automatically
 EXISTING_CNAME=$(aws route53 list-resource-record-sets \
     --hosted-zone-id "$HOSTED_ZONE_ID" \
     --query "ResourceRecordSets[?Name=='${FULL_DOMAIN}.' && Type=='CNAME']" \
-    --output json 2>/dev/null)
+    --output json 2>/dev/null || echo "[]")
 
 if echo "$EXISTING_CNAME" | jq -e '.[0]' > /dev/null 2>&1; then
-    echo "⚠️  Found existing CNAME record for $FULL_DOMAIN — deleting before creating A record"
     CNAME_VALUE=$(echo "$EXISTING_CNAME" | jq -r '.[0].ResourceRecords[0].Value')
-    CNAME_TTL=$(echo "$EXISTING_CNAME" | jq -r '.[0].TTL')
-
-    cat > /tmp/dns-delete-cname.json << EOF
-{
-    "Changes": [
-        {
-            "Action": "DELETE",
-            "ResourceRecordSet": {
-                "Name": "$FULL_DOMAIN",
-                "Type": "CNAME",
-                "TTL": $CNAME_TTL,
-                "ResourceRecords": [
-                    {
-                        "Value": "$CNAME_VALUE"
-                    }
-                ]
-            }
-        }
-    ]
-}
-EOF
-
-    aws route53 change-resource-record-sets \
-        --hosted-zone-id "$HOSTED_ZONE_ID" \
-        --change-batch file:///tmp/dns-delete-cname.json \
-        --query 'ChangeInfo.Id' --output text > /dev/null
-    echo "✅ CNAME deleted"
-    rm -f /tmp/dns-delete-cname.json
-    sleep 2
+    echo "❌ Conflicting CNAME record already exists for $FULL_DOMAIN -> $CNAME_VALUE"
+    echo "Refusing to delete an existing CNAME automatically. Choose a dedicated subdomain or review DNS manually."
+    exit 1
 fi
 
+CHANGE_BATCH_FILE=$(mktemp)
+trap 'rm -f "$CHANGE_BATCH_FILE"' EXIT
+
 # Create/update A record
-cat > /tmp/dns-change.json << EOF
+cat > "$CHANGE_BATCH_FILE" << EOF
 {
     "Changes": [
         {
@@ -100,19 +83,16 @@ EOF
 echo "🔄 Updating DNS record..."
 CHANGE_ID=$(aws route53 change-resource-record-sets \
     --hosted-zone-id "$HOSTED_ZONE_ID" \
-    --change-batch file:///tmp/dns-change.json \
+    --change-batch "file://$CHANGE_BATCH_FILE" \
     --query 'ChangeInfo.Id' \
     --output text)
 
 echo "✅ DNS change submitted: $CHANGE_ID"
 
 # Wait for change to propagate
-echo "⏳ Waiting for DNS propagation (this may take a few minutes)..."
+echo "⏳ Waiting for DNS propagation (this may take a minute)..."
 aws route53 wait resource-record-sets-changed --id "$CHANGE_ID"
 
 echo "🎉 DNS record updated successfully!"
-echo "🌐 Demo available at: http://$FULL_DOMAIN:3000"
-echo "🔗 API available at: http://$FULL_DOMAIN:9001"
-
-# Cleanup
-rm -f /tmp/dns-change.json
+echo "🌐 Demo UI:     https://$FULL_DOMAIN"
+echo "🔗 Health check: https://$FULL_DOMAIN/health"

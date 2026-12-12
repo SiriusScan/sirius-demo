@@ -26,6 +26,7 @@ on:
 
 env:
   AWS_REGION: us-west-2
+  DEMO_DOMAIN: scan.opensecurity.com
   ALERT_THRESHOLD: ${{ github.event.inputs.alert_threshold || '30' }}
 
 jobs:
@@ -37,6 +38,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      issues: write
 
     steps:
       - name: Checkout code
@@ -54,7 +56,6 @@ jobs:
         run: |
           echo "🔍 Finding demo instances..."
 
-          # Get all running demo instances
           INSTANCES=$(aws ec2 describe-instances \
             --region ${{ env.AWS_REGION }} \
             --filters "Name=tag:Project,Values=SiriusDemo" "Name=instance-state-name,Values=running" \
@@ -68,11 +69,10 @@ jobs:
             echo "instances_found=true" >> $GITHUB_OUTPUT
             echo "Found instances:"
             echo "$INSTANCES"
-            
-            # Get the most recent instance
+
             LATEST_INSTANCE=$(echo "$INSTANCES" | head -n1 | awk '{print $1}')
             LATEST_IP=$(echo "$INSTANCES" | head -n1 | awk '{print $2}')
-            
+
             echo "instance_id=$LATEST_INSTANCE" >> $GITHUB_OUTPUT
             echo "public_ip=$LATEST_IP" >> $GITHUB_OUTPUT
           fi
@@ -91,24 +91,19 @@ jobs:
         if: github.event.inputs.check_health != 'false' && steps.find_instances.outputs.instances_found == 'true'
         id: health_check
         run: |
-          echo "🏥 Performing health checks..."
+          echo "🏥 Performing HTTPS health checks against https://${DEMO_DOMAIN}..."
 
-          PUBLIC_IP="${{ steps.find_instances.outputs.public_ip }}"
-          INSTANCE_ID="${{ steps.find_instances.outputs.instance_id }}"
-
-          # Check API health
           API_HEALTH=""
-          if curl -f -s --max-time 10 http://$PUBLIC_IP:9001/health > /dev/null; then
+          if curl -f -s --max-time 10 "https://${DEMO_DOMAIN}/health" > /dev/null; then
             API_HEALTH="healthy"
-            echo "✅ API is healthy"
+            echo "✅ API health probe is healthy"
           else
             API_HEALTH="unhealthy"
-            echo "❌ API is not responding"
+            echo "❌ API health probe is not responding"
           fi
 
-          # Check UI health
           UI_HEALTH=""
-          if curl -f -s --max-time 10 -I http://$PUBLIC_IP:3000 > /dev/null; then
+          if curl -f -s --max-time 10 -I "https://${DEMO_DOMAIN}" > /dev/null; then
             UI_HEALTH="healthy"
             echo "✅ UI is healthy"
           else
@@ -119,7 +114,6 @@ jobs:
           echo "api_health=$API_HEALTH" >> $GITHUB_OUTPUT
           echo "ui_health=$UI_HEALTH" >> $GITHUB_OUTPUT
 
-          # Overall health status
           if [ "$API_HEALTH" = "healthy" ] && [ "$UI_HEALTH" = "healthy" ]; then
             echo "overall_health=healthy" >> $GITHUB_OUTPUT
             echo "✅ Overall health: HEALTHY"
@@ -129,16 +123,16 @@ jobs:
           fi
 
       - name: Check instance status
+        if: steps.find_instances.outputs.instances_found == 'true'
         id: instance_status
         run: |
           echo "🖥️ Checking instance status..."
 
           INSTANCE_ID="${{ steps.find_instances.outputs.instance_id }}"
 
-          # Get detailed instance information
           INSTANCE_INFO=$(aws ec2 describe-instances \
             --region ${{ env.AWS_REGION }} \
-            --instance-ids $INSTANCE_ID \
+            --instance-ids "$INSTANCE_ID" \
             --query 'Reservations[0].Instances[0].[State.Name,LaunchTime,PublicIpAddress,InstanceType]' \
             --output text)
 
@@ -151,7 +145,6 @@ jobs:
           echo "launch_time=$LAUNCH_TIME" >> $GITHUB_OUTPUT
           echo "instance_type=$INSTANCE_TYPE" >> $GITHUB_OUTPUT
 
-          # Calculate uptime
           LAUNCH_TIMESTAMP=$(date -d "$LAUNCH_TIME" +%s)
           CURRENT_TIMESTAMP=$(date +%s)
           UPTIME_MINUTES=$(( (CURRENT_TIMESTAMP - LAUNCH_TIMESTAMP) / 60 ))
@@ -165,19 +158,17 @@ jobs:
         run: |
           echo "💰 Checking AWS costs..."
 
-          # Get current month's costs for demo resources
           CURRENT_MONTH=$(date +%Y-%m)
 
-          # This is a simplified cost check - in production you'd use Cost Explorer API
           echo "📊 Cost monitoring for $CURRENT_MONTH"
           echo "Note: Detailed cost analysis requires Cost Explorer API access"
-          echo "Estimated monthly cost for t3.small: ~$15-20"
+          echo "Estimated monthly cost for t3.medium: ~$30-35"
 
-          # Check for any cost anomalies (simplified)
           INSTANCE_COUNT="${{ steps.find_instances.outputs.instances_found == 'true' && '1' || '0' }}"
           echo "instance_count=$INSTANCE_COUNT" >> $GITHUB_OUTPUT
 
       - name: Generate monitoring report
+        if: steps.find_instances.outputs.instances_found == 'true'
         id: report
         run: |
           echo "📊 Generating monitoring report..."
@@ -191,7 +182,6 @@ jobs:
           UPTIME_MINUTES="${{ steps.instance_status.outputs.uptime_minutes }}"
           INSTANCE_TYPE="${{ steps.instance_status.outputs.instance_type }}"
 
-          # Determine status emoji
           if [ "$OVERALL_HEALTH" = "healthy" ]; then
             STATUS_EMOJI="✅"
             STATUS_TEXT="HEALTHY"
@@ -219,9 +209,8 @@ jobs:
           - **UI Health**: $UI_HEALTH
 
           ## Access URLs
-          - **UI**: http://$PUBLIC_IP:3000
-          - **API**: http://$PUBLIC_IP:9001
-          - **Health Check**: http://$PUBLIC_IP:9001/health
+          - **UI**: https://${DEMO_DOMAIN}
+          - **Health Check**: https://${DEMO_DOMAIN}/health
 
           ## Recommendations
           EOF
@@ -229,9 +218,9 @@ jobs:
           if [ "$OVERALL_HEALTH" = "unhealthy" ]; then
             cat << EOF >> monitoring-report.md
           - ⚠️ **Action Required**: Demo environment is unhealthy
-          - Check service logs for errors
+          - Check container status via SSM Session Manager
           - Consider restarting services or redeploying
-          - Verify all dependencies are running
+          - Verify Caddy TLS certificate and upstream services
           EOF
           else
             cat << EOF >> monitoring-report.md
@@ -248,6 +237,7 @@ jobs:
           EOF
 
       - name: Upload monitoring report
+        if: steps.find_instances.outputs.instances_found == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: monitoring-report
@@ -261,7 +251,6 @@ jobs:
             const fs = require('fs');
             const report = fs.readFileSync('monitoring-report.md', 'utf8');
 
-            // Check if there's already an open issue for this problem
             const issues = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -270,7 +259,6 @@ jobs:
             });
 
             if (issues.data.length === 0) {
-              // Create new issue
               await github.rest.issues.create({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -279,7 +267,6 @@ jobs:
                 labels: ['demo-health', 'automated']
               });
             } else {
-              // Update existing issue
               const issue = issues.data[0];
               await github.rest.issues.createComment({
                 owner: context.repo.owner,

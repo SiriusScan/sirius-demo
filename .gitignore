@@ -15,6 +15,11 @@ override.tf.json
 .aws/
 *.pem
 *.key
+*.crt
+
+# Runtime secrets (generated per deploy)
+secrets/*
+!secrets/.gitignore
 
 # Environment
 .env

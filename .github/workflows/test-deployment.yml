@@ -9,6 +9,10 @@ on:
       - "scripts/**"
       - "data/**"
       - "fixtures/**"
+      - "caddy/**"
+      - "rabbitmq/**"
+      - "demo-target/**"
+      - "docker-compose.demo.yml"
       - ".github/workflows/**"
 
   # Manual trigger for testing
@@ -42,13 +46,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
-
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
@@ -58,11 +55,6 @@ jobs:
         run: |
           echo "🔍 Checking Terraform formatting..."
           terraform -chdir=${{ env.TERRAFORM_DIR }} fmt -check -recursive
-          if [ $? -ne 0 ]; then
-            echo "❌ Terraform files are not properly formatted"
-            echo "Run 'terraform -chdir=${{ env.TERRAFORM_DIR }} fmt -recursive' to fix"
-            exit 1
-          fi
           echo "✅ Terraform formatting is correct"
 
       - name: Terraform Init
@@ -74,11 +66,23 @@ jobs:
         run: |
           echo "✅ Validating Terraform configuration..."
           terraform -chdir=${{ env.TERRAFORM_DIR }} validate -no-color
-          if [ $? -ne 0 ]; then
-            echo "❌ Terraform validation failed"
-            exit 1
-          fi
           echo "✅ Terraform configuration is valid"
+
+      - name: Validate Docker Compose configuration
+        run: |
+          echo "🐳 Validating docker-compose.demo.yml..."
+          mkdir -p secrets
+          printf 'ci-dummy-api-key\n' > secrets/sirius_api_key.txt
+          printf 'ci-dummy-cert\n' > secrets/grpc-server.crt
+          printf 'ci-dummy-key\n' > secrets/grpc-server.key
+          POSTGRES_PASSWORD=ci-dummy-pg \
+          RABBITMQ_DEFAULT_PASS=ci-dummy-rmq \
+          RABBITMQ_URL=amqp://sirius:ci-dummy-rmq@sirius-rabbitmq:5672/ \
+          NEXTAUTH_SECRET=ci-dummy-nextauth \
+          INITIAL_ADMIN_PASSWORD=ci-dummy-admin \
+            docker compose -f docker-compose.demo.yml config --quiet
+          rm -f secrets/sirius_api_key.txt secrets/grpc-server.crt secrets/grpc-server.key
+          echo "✅ docker-compose.demo.yml is valid"
 
       - name: Check for required files
         run: |
@@ -89,8 +93,13 @@ jobs:
             "${{ env.TERRAFORM_DIR }}/variables.tf"
             "${{ env.TERRAFORM_DIR }}/outputs.tf"
             "${{ env.TERRAFORM_DIR }}/user_data.sh"
+            "docker-compose.demo.yml"
+            "caddy/Caddyfile"
+            "rabbitmq/rabbitmq.conf"
+            "demo-target/index.html"
             "scripts/monitor_demo.sh"
             "scripts/seed_demo.sh"
+            "scripts/update-dns.sh"
             "scripts/wait_for_api.sh"
           )
 
@@ -103,47 +112,27 @@ jobs:
             fi
           done
 
-      - name: Validate user_data.sh script
+      - name: Validate shell scripts
         run: |
-          echo "🔍 Validating user_data.sh script..."
+          echo "🔍 Validating shell scripts..."
 
-          # Check if script is executable
           if [ ! -x "${{ env.TERRAFORM_DIR }}/user_data.sh" ]; then
             echo "❌ user_data.sh is not executable"
             exit 1
           fi
 
-          # Basic syntax check
-          bash -n "${{ env.TERRAFORM_DIR }}/user_data.sh"
-          if [ $? -ne 0 ]; then
-            echo "❌ user_data.sh has syntax errors"
-            exit 1
-          fi
-
-          echo "✅ user_data.sh script is valid"
-
-      - name: Validate monitoring scripts
-        run: |
-          echo "🔍 Validating monitoring scripts..."
-
           SCRIPTS=(
+            "${{ env.TERRAFORM_DIR }}/user_data.sh"
             "scripts/monitor_demo.sh"
             "scripts/seed_demo.sh"
+            "scripts/update-dns.sh"
             "scripts/wait_for_api.sh"
+            "scripts/cleanup-aws-resources.sh"
           )
 
           for script in "${SCRIPTS[@]}"; do
             if [ -f "$script" ]; then
-              # Make executable
-              chmod +x "$script"
-              
-              # Basic syntax check
               bash -n "$script"
-              if [ $? -ne 0 ]; then
-                echo "❌ $script has syntax errors"
-                exit 1
-              fi
-              
               echo "✅ $script is valid"
             fi
           done
@@ -182,6 +171,7 @@ jobs:
           - **Terraform Format**: ✅ Passed
           - **Terraform Init**: ✅ Passed
           - **Terraform Validate**: ✅ Passed
+          - **Docker Compose Config**: ✅ Passed
           - **Required Files**: ✅ All present
           - **Script Validation**: ✅ All valid
           - **Demo Data**: ✅ Present
@@ -189,12 +179,8 @@ jobs:
           ## Configuration Summary
           - **AWS Region**: ${{ env.AWS_REGION }}
           - **Terraform Directory**: ${{ env.TERRAFORM_DIR }}
-          - **Instance Type**: t3.small
-
-          ## Next Steps
-          1. Configuration is ready for deployment
-          2. All validation checks passed
-          3. Safe to merge or deploy
+          - **Instance Type**: t3.medium
+          - **Demo Domain**: https://scan.opensecurity.com
 
           ---
           *This validation was performed automatically by GitHub Actions*
@@ -205,21 +191,6 @@ jobs:
         with:
           name: validation-summary
           path: validation-summary.md
-
-      - name: Comment on PR
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const summary = fs.readFileSync('validation-summary.md', 'utf8');
-
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: summary
-            });
 
       - name: Validation success notification
         if: success()

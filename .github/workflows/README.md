@@ -120,7 +120,7 @@ The AWS access keys need permissions for:
 | ----------------------- | ------------------------- | -------------------------- |
 | `AWS_ACCESS_KEY_ID`     | AWS access key ID         | Yes                        |
 | `AWS_SECRET_ACCESS_KEY` | AWS secret access key     | Yes                        |
-| `AWS_REGION`            | AWS region for deployment | No (defaults to us-east-1) |
+| `AWS_REGION`            | AWS region for deployment | No (defaults to us-west-2) |
 
 ## Usage Examples
 
@@ -235,17 +235,17 @@ gh run view <run-id>
 aws ec2 describe-instances --filters "Name=tag:Project,Values=SiriusDemo"
 
 # Access instance via SSM
-aws ssm start-session --target <instance-id> --region us-east-1
+aws ssm start-session --target <instance-id> --region us-west-2
 ```
 
 ## Cost Management
 
 ### Estimated Costs
 
-- **t3.small Instance**: ~$15/month
+- **t3.medium Instance**: ~$30/month
 - **EBS Storage**: ~$2.40/month
 - **Data Transfer**: ~$1-5/month
-- **Total**: ~$18-22/month per instance
+- **Total**: ~$33-38/month per instance
 
 ### Cost Optimization
 

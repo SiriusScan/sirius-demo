@@ -396,7 +396,7 @@
         "id": "5.6",
         "title": "Test API and UI functionality",
         "description": "Verify deployed application works correctly",
-        "details": "Test application: 1) Access UI at http://sirius.opensecurity.com:3000 or http://<IP>:3000, 2) Verify UI loads and displays correctly, 3) Test API at http://sirius.opensecurity.com:9001/health (or correct endpoint from 1.3), 4) Verify API returns healthy status with correct JSON format, 5) Test basic application functionality if possible, 6) Check that demo mode features work if applicable.",
+        "details": "Test application: 1) Access UI at https://scan.opensecurity.com, 2) Verify UI loads and displays correctly, 3) Test API health at https://scan.opensecurity.com/health, 4) Verify API returns healthy status with correct JSON format, 5) Test basic application functionality if possible, 6) Check that demo mode features work if applicable.",
         "status": "pending",
         "priority": "high",
         "dependencies": ["5.5"],
