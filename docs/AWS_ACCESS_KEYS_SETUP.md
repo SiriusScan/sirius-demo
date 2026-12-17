@@ -163,6 +163,11 @@ The access keys need these permissions:
 - `dynamodb:GetItem`
 - `dynamodb:PutItem`
 - `dynamodb:DeleteItem`
+- `dynamodb:UpdateTable` (deletion protection)
+- `dynamodb:UpdateContinuousBackups`
+- `dynamodb:TagResource`
+
+The deploy workflow also bootstraps the state bucket when it is missing (`s3:CreateBucket`, versioning, encryption, public access block, lifecycle, and a bucket policy that denies `s3:DeleteBucket`) and imports existing EC2, Elastic IP, and IAM resources. `AmazonS3FullAccess`, `DynamoDBFullAccess`, `AmazonEC2FullAccess`, and `IAMFullAccess` already cover those calls. Cleanup workflows are not allowed to delete the state bucket or lock table.
 
 ## Security Best Practices
 

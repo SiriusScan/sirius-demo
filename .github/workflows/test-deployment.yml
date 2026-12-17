@@ -101,6 +101,12 @@ jobs:
             "scripts/seed_demo.sh"
             "scripts/update-dns.sh"
             "scripts/wait_for_api.sh"
+            "scripts/ensure-terraform-backend.sh"
+            "scripts/adopt-demo-resources.sh"
+            "scripts/deploy-demo-terraform.sh"
+            "scripts/sweep-orphaned-demo-resources.sh"
+            "scripts/assert-backend-unchanged.sh"
+            "scripts/lib/demo-backend.sh"
           )
 
           for file in "${REQUIRED_FILES[@]}"; do
@@ -128,6 +134,12 @@ jobs:
             "scripts/update-dns.sh"
             "scripts/wait_for_api.sh"
             "scripts/cleanup-aws-resources.sh"
+            "scripts/ensure-terraform-backend.sh"
+            "scripts/adopt-demo-resources.sh"
+            "scripts/deploy-demo-terraform.sh"
+            "scripts/sweep-orphaned-demo-resources.sh"
+            "scripts/assert-backend-unchanged.sh"
+            "scripts/lib/demo-backend.sh"
           )
 
           for script in "${SCRIPTS[@]}"; do
@@ -136,6 +148,14 @@ jobs:
               echo "✅ $script is valid"
             fi
           done
+
+          python3 -m py_compile scripts/assert_plan_preserves_eip.py scripts/lib/select_demo_resources.py
+          echo "✅ Python recovery helpers compile"
+
+      - name: Run state recovery tests
+        run: |
+          python3 tests/test_demo_recovery.py
+          bash tests/test_backend_scripts.sh
 
       - name: Check demo data files
         run: |

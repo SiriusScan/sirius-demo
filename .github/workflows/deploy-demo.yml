@@ -1,5 +1,10 @@
 name: Deploy SiriusScan Demo
 
+# Queue a second deploy instead of cancelling one that is already applying.
+concurrency:
+  group: sirius-demo-deploy
+  cancel-in-progress: false
+
 on:
   # Scheduled rebuilds (daily at 2 AM UTC)
   schedule:
@@ -14,7 +19,7 @@ on:
         default: false
         type: boolean
       force_rebuild:
-        description: "Force full destroy/recreate even if instance is healthy"
+        description: "Force a full in-state instance replacement even if the instance is healthy"
         required: false
         default: false
         type: boolean
@@ -22,6 +27,16 @@ on:
         description: "GHCR image tag to deploy (default: latest)"
         required: false
         default: "latest"
+        type: string
+      instance_id:
+        description: "EC2 instance to adopt when several demo instances exist and DNS does not identify one"
+        required: false
+        default: ""
+        type: string
+      eip_allocation_id:
+        description: "EIP allocation to adopt when several demo EIPs exist and DNS does not identify one"
+        required: false
+        default: ""
         type: string
 
   # Trigger from main Sirius repository
@@ -257,9 +272,9 @@ jobs:
 
           echo "Fast update verified — all services healthy at https://${DEMO_DOMAIN}"
 
-  # ── Full deploy: terraform destroy + apply ───────────────────────────────
+  # ── Full deploy: bootstrap state, adopt live resources, terraform apply ──
   full-deploy:
-    name: Full Deploy (terraform destroy/apply)
+    name: Full Deploy (adopt and apply)
     runs-on: ubuntu-latest
     needs: preflight
     if: needs.preflight.outputs.strategy == 'full'
@@ -271,6 +286,16 @@ jobs:
     permissions:
       id-token: write
       contents: read
+
+    env:
+      TF_VAR_vpc_id: vpc-416eeb39
+      TF_VAR_subnet_id: subnet-d31ffe8e
+      TF_VAR_aws_region: us-west-2
+      TF_VAR_demo_domain: ${{ env.DEMO_DOMAIN }}
+      TF_VAR_instance_type: ${{ env.DEMO_INSTANCE_TYPE }}
+      TF_VAR_root_volume_size: "30"
+      DEMO_INSTANCE_ID: ${{ github.event.inputs.instance_id }}
+      DEMO_EIP_ALLOCATION_ID: ${{ github.event.inputs.eip_allocation_id }}
 
     steps:
       - name: Checkout code
@@ -290,37 +315,34 @@ jobs:
         with:
           terraform_version: 1.6.0
 
+      - name: Ensure Terraform backend
+        run: |
+          chmod +x scripts/ensure-terraform-backend.sh \
+            scripts/adopt-demo-resources.sh \
+            scripts/deploy-demo-terraform.sh \
+            scripts/sweep-orphaned-demo-resources.sh \
+            scripts/assert_plan_preserves_eip.py
+          ./scripts/ensure-terraform-backend.sh
+
       - name: Terraform Init
-        run: terraform -chdir=${{ env.TERRAFORM_DIR }} init
+        run: terraform -chdir=${{ env.TERRAFORM_DIR }} init -input=false -lock-timeout=5m
 
       - name: Terraform Validate
         run: terraform -chdir=${{ env.TERRAFORM_DIR }} validate -no-color
 
-      - name: Destroy existing infrastructure
-        run: |
-          chmod +x scripts/cleanup-aws-resources.sh
-          ./scripts/cleanup-aws-resources.sh
-        continue-on-error: true
-
-      - name: Wait for cleanup
-        run: sleep 30
+      - name: Adopt existing demo resources
+        env:
+          TF_VAR_image_tag: ${{ needs.preflight.outputs.image_tag }}
+          TF_VAR_public_key: ${{ secrets.DEMO_SSH_PUBLIC_KEY }}
+        run: ./scripts/adopt-demo-resources.sh
 
       - name: Deploy new infrastructure
         id: deploy
+        env:
+          TF_VAR_image_tag: ${{ needs.preflight.outputs.image_tag }}
+          TF_VAR_public_key: ${{ secrets.DEMO_SSH_PUBLIC_KEY }}
         run: |
-          IMAGE_TAG="${{ needs.preflight.outputs.image_tag }}"
-
-          terraform -chdir=${{ env.TERRAFORM_DIR }} init
-          terraform -chdir=${{ env.TERRAFORM_DIR }} apply \
-            -var="vpc_id=vpc-416eeb39" \
-            -var="subnet_id=subnet-d31ffe8e" \
-            -var="aws_region=us-west-2" \
-            -var="demo_domain=${{ env.DEMO_DOMAIN }}" \
-            -var="instance_type=${{ env.DEMO_INSTANCE_TYPE }}" \
-            -var="root_volume_size=30" \
-            -var="image_tag=$IMAGE_TAG" \
-            -var='public_key=${{ secrets.DEMO_SSH_PUBLIC_KEY }}' \
-            -auto-approve
+          ./scripts/deploy-demo-terraform.sh
 
           INSTANCE_ID=$(terraform -chdir=${{ env.TERRAFORM_DIR }} output -raw instance_id)
           PUBLIC_IP=$(terraform -chdir=${{ env.TERRAFORM_DIR }} output -raw instance_public_ip)
@@ -329,6 +351,10 @@ jobs:
           echo "public_ip=$PUBLIC_IP" >> "$GITHUB_OUTPUT"
           echo "ui_url=https://${DEMO_DOMAIN}" >> "$GITHUB_OUTPUT"
           echo "health_url=https://${DEMO_DOMAIN}/health" >> "$GITHUB_OUTPUT"
+
+      - name: Sweep orphaned demo resources
+        if: steps.deploy.outcome == 'success'
+        run: ./scripts/sweep-orphaned-demo-resources.sh
 
       - name: Update Route 53 DNS (scan.opensecurity.com)
         run: |

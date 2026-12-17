@@ -1,11 +1,23 @@
 #!/bin/bash
 
-# Comprehensive AWS resource cleanup for SiriusScan demo
-# This script ensures all demo resources are properly removed
+# Comprehensive AWS resource cleanup for SiriusScan demo.
+# This is a manual emergency teardown. The deploy workflow does not call it.
+# It must never delete the Terraform state bucket or lock table; those are
+# bootstrapped by scripts/ensure-terraform-backend.sh and hold remote state.
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/demo-backend.sh
+source "$SCRIPT_DIR/lib/demo-backend.sh"
+load_backend_config
+
 echo "🧹 Starting comprehensive AWS resource cleanup..."
+echo "Protected from this cleanup: s3://${TF_STATE_BUCKET} and DynamoDB table ${TF_LOCK_TABLE}"
+if ! backend_is_protected bucket "$TF_STATE_BUCKET" || ! backend_is_protected table "$TF_LOCK_TABLE"; then
+  echo "Terraform backend is not marked protected; refusing to clean up" >&2
+  exit 1
+fi
 
 # Function to check if a resource exists
 resource_exists() {
@@ -125,7 +137,9 @@ if [ ! -z "$ROLES" ] && [ "$ROLES" != "None" ]; then
     for role_name in $ROLES; do
         echo "Found IAM role: $role_name"
         
-        # Detach policies
+        # Detach managed policies and delete inline policies before the role.
+        # The demo role carries an inline SSM parameter policy; DeleteRole
+        # fails while any inline policy remains.
         echo "Detaching policies from role: $role_name"
         aws iam detach-role-policy \
             --role-name "$role_name" \
@@ -134,6 +148,19 @@ if [ ! -z "$ROLES" ] && [ "$ROLES" != "None" ]; then
         aws iam detach-role-policy \
             --role-name "$role_name" \
             --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore || true
+
+        INLINE_POLICIES=$(aws iam list-role-policies \
+            --role-name "$role_name" \
+            --query 'PolicyNames[]' \
+            --output text 2>/dev/null || echo "")
+        if [ -n "$INLINE_POLICIES" ] && [ "$INLINE_POLICIES" != "None" ]; then
+            for policy_name in $INLINE_POLICIES; do
+                echo "Deleting inline policy $policy_name from role $role_name"
+                aws iam delete-role-policy \
+                    --role-name "$role_name" \
+                    --policy-name "$policy_name" || true
+            done
+        fi
         
         # Delete role
         echo "Deleting IAM role: $role_name"

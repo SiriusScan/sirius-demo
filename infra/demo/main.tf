@@ -8,7 +8,9 @@ terraform {
     }
   }
 
-  # Backend configuration for remote state management
+  # Remote state. scripts/ensure-terraform-backend.sh creates this bucket and
+  # lock table when they are missing (versioning, encryption, public access
+  # block, and deletion protection). Cleanup workflows must not delete them.
   backend "s3" {
     bucket         = "sirius-demo-tfstate-463192224457"
     key            = "demo/terraform.tfstate"
@@ -169,6 +171,10 @@ resource "aws_iam_role" "demo_instance" {
   tags = {
     Name = "sirius-demo-instance-role"
   }
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # Attach SSM managed policy for Session Manager access
@@ -186,6 +192,10 @@ resource "aws_iam_role_policy_attachment" "cloudwatch_agent" {
 resource "aws_iam_role_policy" "demo_instance_ssm_parameters" {
   name_prefix = "sirius-demo-ssm-parameters-"
   role        = aws_iam_role.demo_instance.id
+
+  lifecycle {
+    create_before_destroy = true
+  }
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -211,6 +221,10 @@ resource "aws_iam_instance_profile" "demo" {
   tags = {
     Name = "sirius-demo-instance-profile"
   }
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # Elastic IP for demo (static IP that persists across instance recreations)
@@ -221,9 +235,11 @@ resource "aws_eip" "demo" {
     Name = "sirius-demo-eip"
   }
 
-  # Prevent accidental deletion of static IP
+  # Keep the address that scan.opensecurity.com points at. A replacement
+  # would allocate a second EIP and orphan this one. Deleting it on purpose
+  # requires removing prevent_destroy first.
   lifecycle {
-    prevent_destroy       = false # Set to true in production to fully protect
+    prevent_destroy       = true
     create_before_destroy = true
   }
 }
@@ -271,6 +287,7 @@ resource "aws_instance" "demo" {
 
 # Associate EIP with instance
 resource "aws_eip_association" "demo" {
-  instance_id   = aws_instance.demo.id
-  allocation_id = aws_eip.demo.id
+  instance_id         = aws_instance.demo.id
+  allocation_id       = aws_eip.demo.id
+  allow_reassociation = true
 }
