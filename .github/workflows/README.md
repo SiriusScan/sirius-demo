@@ -18,7 +18,7 @@ This directory contains GitHub Actions workflows for automating the SiriusScan d
 **Key Features**:
 
 - OIDC authentication with AWS
-- Terraform destroy → apply → validate cycle
+- Bootstrap the Terraform state backend, adopt existing demo resources, then terraform apply
 - Health checks for API and UI services
 - Data seeding automation
 - Deployment summary generation

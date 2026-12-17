@@ -26,7 +26,7 @@ The demo pulls **prebuilt, multi-arch Sirius Community Docker images** (`ghcr.io
 | **Full deploy** | No instance / unhealthy / scheduled / force-rebuild | ~10 min |
 
 - **Fast update** runs via AWS SSM in `/opt/sirius/demo`: `git pull --ff-only origin main`, updates `IMAGE_TAG`, then runs `docker compose -f docker-compose.demo.yml pull && up -d --remove-orphans`.
-- **Full deploy** tears down and recreates the EC2 instance with Terraform, updates the Route 53 A record for `scan.opensecurity.com`, waits for HTTPS health checks through Caddy, and runs loopback data seeding over SSM (failing the deploy if seeding fails).
+- **Full deploy** bootstraps the Terraform state bucket and lock table if they are missing, adopts the already-running demo instance and its Elastic IP into state, then applies Terraform. A full deploy replaces the EC2 instance in state (the same Elastic IP and `scan.opensecurity.com` address stay in place) and removes only leftover demo resources that Terraform does not manage. It then updates the Route 53 A record, waits for HTTPS health checks through Caddy, and runs loopback data seeding over SSM (failing the deploy if seeding fails).
 
 ### Trigger Flow
 
@@ -137,13 +137,16 @@ gh workflow run deploy-demo.yml --field image_tag=v1.3.0
 ### Terraform (direct)
 
 ```bash
-cd infra/demo
-terraform init
-terraform apply \
-  -var="vpc_id=vpc-XXXXX" \
-  -var="subnet_id=subnet-XXXXX" \
-  -var="demo_domain=scan.opensecurity.com" \
-  -var="image_tag=latest"
+export TF_VAR_vpc_id=vpc-XXXXX
+export TF_VAR_subnet_id=subnet-XXXXX
+export TF_VAR_demo_domain=scan.opensecurity.com
+export TF_VAR_image_tag=latest
+
+./scripts/ensure-terraform-backend.sh
+terraform -chdir=infra/demo init
+# Only when the state bucket is empty but the demo instance is already running:
+./scripts/adopt-demo-resources.sh
+terraform -chdir=infra/demo apply
 ```
 
 ## Infrastructure
@@ -156,7 +159,7 @@ terraform apply \
 | Static IP | Elastic IP (managed by Terraform) |
 | DNS | Route 53 A record → `scan.opensecurity.com` (never modifies `CNAME` records) |
 | Access | AWS SSM Session Manager (SSH closed by default) |
-| State | Encrypted S3 + DynamoDB lock |
+| State | Encrypted, versioned S3 bucket + DynamoDB lock. Deploy creates them when missing; cleanup cannot delete them. |
 
 ### Estimated Monthly Cost
 

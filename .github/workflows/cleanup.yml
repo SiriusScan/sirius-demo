@@ -49,6 +49,12 @@ jobs:
         with:
           terraform_version: 1.6.0
 
+      - name: Record Terraform backend status
+        id: backend_before
+        run: |
+          chmod +x scripts/ensure-terraform-backend.sh scripts/assert-backend-unchanged.sh
+          ./scripts/ensure-terraform-backend.sh check | tee backend-before.txt
+
       - name: List existing instances
         id: list_instances
         run: |
@@ -230,6 +236,10 @@ jobs:
         with:
           name: cleanup-summary
           path: cleanup-summary.md
+
+      - name: Assert Terraform backend was not deleted
+        if: always()
+        run: ./scripts/assert-backend-unchanged.sh backend-before.txt
 
       - name: Cleanup success notification
         if: success()
